@@ -1,0 +1,1710 @@
+openapi: 3.1.0
+info:
+  title: Bascule API
+  version: 0.1.0
+  summary: Plateforme auto-hébergée de mise à jour sécurisée à distance et de gestion de flotte ESP32-C6.
+  description: |
+    Contrat OpenAPI **v0** (à figer dans le sprint 1 avec le membre 2, puis versionné).
+
+    Deux surfaces :
+    - `/api/v1` : utilisateurs (session par cookie + jeton CSRF), port HTTPS standard.
+    - `/device/v1` : appareils (mTLS direct sur le port 8443, identité = certificat client).
+      Seul `POST /device/v1/enroll` utilise un jeton d'enrôlement à usage unique (pas encore de certificat).
+
+    Conventions :
+    - JSON, dates ISO 8601 en UTC.
+    - Erreurs normalisées `application/problem+json` (RFC 9457).
+    - Pagination par curseur (`cursor`, `limit`, réponse `next_cursor`).
+    - Rapports appareils idempotents via l'en-tête `Idempotency-Key`.
+    - Après le jalon J1 (22 novembre) : aucun changement incompatible sans nouvelle version de l'API.
+  license:
+    name: Propriétaire - équipe Core Dumped
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: https://bascule.example.org
+    description: Surface utilisateurs (domaine à définir)
+  - url: https://bascule.example.org:8443
+    description: Surface appareils (mTLS, domaine à définir)
+
+tags:
+  - name: Auth
+  - name: Organisations
+  - name: Utilisateurs
+  - name: Appareils
+  - name: Groupes
+  - name: Releases
+  - name: Déploiements
+  - name: Plantages
+  - name: Audit
+  - name: Temps réel
+  - name: API appareils
+
+paths:
+  # ───────────────────────── Authentification ─────────────────────────
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Inscription
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Compte créé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Connexion (ouvre une session)
+      description: Limitation de débit anti force brute. Pose le cookie de session et retourne le jeton CSRF.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Session ouverte
+          headers:
+            Set-Cookie:
+              description: Cookie de session `HttpOnly; Secure; SameSite=Strict`
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Déconnexion
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Session fermée }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentSession
+      summary: Utilisateur et session courants
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Session courante
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/password/change:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Changement de mot de passe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, format: password, writeOnly: true }
+                new_password: { type: string, format: password, minLength: 12, writeOnly: true }
+      responses:
+        '204': { description: Mot de passe modifié }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/password/reset-request:
+    post:
+      tags: [Auth]
+      operationId: requestPasswordReset
+      summary: Demande de réinitialisation du mot de passe
+      description: Répond toujours 202 pour ne pas révéler l'existence d'un compte. Limitation de débit.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '202': { description: Demande prise en compte }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/password/reset-confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmPasswordReset
+      summary: Confirmation de la réinitialisation
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token: { type: string, writeOnly: true }
+                new_password: { type: string, format: password, minLength: 12, writeOnly: true }
+      responses:
+        '204': { description: Mot de passe réinitialisé }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  # ───────────────────────── Organisations ─────────────────────────
+  /api/v1/organizations:
+    get:
+      tags: [Organisations]
+      operationId: listOrganizations
+      summary: Liste des organisations accessibles
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page d'organisations
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Organisations]
+      operationId: createOrganization
+      summary: Créer une organisation
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationInput' }
+      responses:
+        '201':
+          description: Organisation créée
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organizations/{orgId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Organisations]
+      operationId: getOrganization
+      summary: Détail d'une organisation
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Organisation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Organisations]
+      operationId: updateOrganization
+      summary: Modifier une organisation
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrganizationInput' }
+      responses:
+        '200':
+          description: Organisation modifiée
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────── Utilisateurs et rôles ─────────────────────────
+  /api/v1/users:
+    get:
+      tags: [Utilisateurs]
+      operationId: listUsers
+      summary: Liste des utilisateurs de l'organisation courante
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: role
+          in: query
+          schema: { $ref: '#/components/schemas/Role' }
+        - $ref: '#/components/parameters/Search'
+      responses:
+        '200':
+          description: Page d'utilisateurs
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Utilisateurs]
+      operationId: createUser
+      summary: Créer / inviter un utilisateur
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserInput' }
+      responses:
+        '201':
+          description: Utilisateur créé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/users/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Utilisateurs]
+      operationId: getUser
+      summary: Détail d'un utilisateur
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Utilisateur
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Utilisateurs]
+      operationId: updateUser
+      summary: Modifier un utilisateur ou son rôle
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string }
+                role: { $ref: '#/components/schemas/Role' }
+                active: { type: boolean }
+      responses:
+        '200':
+          description: Utilisateur modifié
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Utilisateurs]
+      operationId: deleteUser
+      summary: Supprimer un utilisateur
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Utilisateur supprimé }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────── Appareils ─────────────────────────
+  /api/v1/devices:
+    get:
+      tags: [Appareils]
+      operationId: listDevices
+      summary: Liste des appareils (recherche, filtre, tri)
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Search'
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/DeviceStatus' }
+        - name: group_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: firmware_version
+          in: query
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: Champ de tri, préfixé par `-` pour l'ordre décroissant.
+          schema:
+            type: string
+            enum: [name, -name, last_seen_at, -last_seen_at, firmware_version, -firmware_version, created_at, -created_at]
+            default: name
+      responses:
+        '200':
+          description: Page d'appareils
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Device' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Appareils]
+      operationId: createDevice
+      summary: Pré-déclarer un appareil
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceInput' }
+      responses:
+        '201':
+          description: Appareil créé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/devices/{deviceId}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Appareils]
+      operationId: getDevice
+      summary: Détail d'un appareil
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Appareil
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Appareils]
+      operationId: updateDevice
+      summary: Modifier un appareil
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                labels:
+                  type: object
+                  additionalProperties: { type: string }
+      responses:
+        '200':
+          description: Appareil modifié
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Appareils]
+      operationId: deleteDevice
+      summary: Supprimer / révoquer un appareil (révoque son certificat)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Appareil supprimé }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/devices/enrollment-tokens:
+    post:
+      tags: [Appareils]
+      operationId: createEnrollmentToken
+      summary: Générer un jeton d'enrôlement à usage unique
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group_id: { type: string, format: uuid }
+                expires_in_seconds: { type: integer, minimum: 60, maximum: 604800, default: 86400 }
+      responses:
+        '201':
+          description: Jeton créé (affiché une seule fois)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/devices/{deviceId}/telemetry:
+    get:
+      tags: [Appareils]
+      operationId: getDeviceTelemetry
+      summary: Historique de télémétrie d'un appareil
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Mesures
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/TelemetrySample' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────── Groupes ─────────────────────────
+  /api/v1/groups:
+    get:
+      tags: [Groupes]
+      operationId: listGroups
+      summary: Liste des groupes d'appareils
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Search'
+      responses:
+        '200':
+          description: Page de groupes
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Group' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Groupes]
+      operationId: createGroup
+      summary: Créer un groupe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GroupInput' }
+      responses:
+        '201':
+          description: Groupe créé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Group' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/groups/{groupId}:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      tags: [Groupes]
+      operationId: getGroup
+      summary: Détail d'un groupe
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Groupe
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Group' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Groupes]
+      operationId: updateGroup
+      summary: Modifier un groupe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GroupInput' }
+      responses:
+        '200':
+          description: Groupe modifié
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Group' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Groupes]
+      operationId: deleteGroup
+      summary: Supprimer un groupe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Groupe supprimé }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/groups/{groupId}/devices/{deviceId}:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+      - $ref: '#/components/parameters/DeviceId'
+    put:
+      tags: [Groupes]
+      operationId: addDeviceToGroup
+      summary: Ajouter un appareil au groupe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Appareil ajouté (idempotent) }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Groupes]
+      operationId: removeDeviceFromGroup
+      summary: Retirer un appareil du groupe
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Appareil retiré }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────── Releases ─────────────────────────
+  /api/v1/releases:
+    get:
+      tags: [Releases]
+      operationId: listReleases
+      summary: Liste des releases
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: signature_status
+          in: query
+          schema: { $ref: '#/components/schemas/SignatureStatus' }
+      responses:
+        '200':
+          description: Page de releases
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Releases]
+      operationId: createRelease
+      summary: Créer une release (envoi du binaire et des métadonnées)
+      description: Une image non signée ou à signature invalide est refusée.
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [version, binary, signature]
+              properties:
+                version: { type: string, description: Version sémantique, example: 1.4.0 }
+                notes: { type: string }
+                build_id: { type: string, description: Identifiant de build (pour la symbolisation) }
+                binary: { type: string, format: binary }
+                elf: { type: string, format: binary, description: Exécutable avec symboles (pipeline des plantages) }
+                signature: { type: string, format: binary }
+      responses:
+        '201':
+          description: Release créée
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Release' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /api/v1/releases/{releaseId}:
+    parameters:
+      - $ref: '#/components/parameters/ReleaseId'
+    get:
+      tags: [Releases]
+      operationId: getRelease
+      summary: Détail d'une release et état de sa signature
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Release
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Release' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Releases]
+      operationId: deleteRelease
+      summary: Supprimer une release non utilisée par un déploiement
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      responses:
+        '204': { description: Release supprimée }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ───────────────────────── Déploiements ─────────────────────────
+  /api/v1/deployments:
+    get:
+      tags: [Déploiements]
+      operationId: listDeployments
+      summary: Liste des déploiements (filtre par état)
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/DeploymentState' }
+        - name: release_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Page de déploiements
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Deployment' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Déploiements]
+      operationId: createDeployment
+      summary: Créer un déploiement (état brouillon)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeploymentInput' }
+      responses:
+        '201':
+          description: Déploiement créé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Deployment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/deployments/{deploymentId}:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      tags: [Déploiements]
+      operationId: getDeployment
+      summary: Détail d'un déploiement (paliers, portes de santé, compteurs)
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Déploiement
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Deployment' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/deployments/{deploymentId}/devices:
+    get:
+      tags: [Déploiements]
+      operationId: listDeploymentDevices
+      summary: Appareils d'un déploiement avec leur état
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/DeploymentDeviceState' }
+        - name: stage
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Page d'appareils du déploiement
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/DeploymentDevice' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/deployments/{deploymentId}/submit:
+    post:
+      tags: [Déploiements]
+      operationId: submitDeployment
+      summary: Soumettre pour approbation (brouillon -> en_attente_approbation)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+  /api/v1/deployments/{deploymentId}/approve:
+    post:
+      tags: [Déploiements]
+      operationId: approveDeployment
+      summary: Approuver (approbateur différent du créateur)
+      description: Refus (403) si l'approbateur est le créateur. La décision est écrite dans le journal d'audit.
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+  /api/v1/deployments/{deploymentId}/reject:
+    post:
+      tags: [Déploiements]
+      operationId: rejectDeployment
+      summary: Rejeter (approbateur différent du créateur)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+  /api/v1/deployments/{deploymentId}/pause:
+    post:
+      tags: [Déploiements]
+      operationId: pauseDeployment
+      summary: Mettre en pause (en_cours -> en_pause)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+  /api/v1/deployments/{deploymentId}/resume:
+    post:
+      tags: [Déploiements]
+      operationId: resumeDeployment
+      summary: Reprendre (en_pause -> en_cours)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+  /api/v1/deployments/{deploymentId}/cancel:
+    post:
+      tags: [Déploiements]
+      operationId: cancelDeployment
+      summary: Annuler (en_cours ou en_pause -> annule)
+      security: [{ cookieAuth: [], csrfToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/DeploymentId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { $ref: '#/components/responses/DeploymentTransitioned' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  # ───────────────────────── Plantages ─────────────────────────
+  /api/v1/crashes:
+    get:
+      tags: [Plantages]
+      operationId: listCrashGroups
+      summary: Groupes de plantages (regroupés par signature)
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: release_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [-last_seen_at, -occurrences, first_seen_at]
+            default: -last_seen_at
+      responses:
+        '200':
+          description: Page de groupes de plantages
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/CrashGroup' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/crashes/{crashGroupId}:
+    parameters:
+      - name: crashGroupId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Plantages]
+      operationId: getCrashGroup
+      summary: Détail d'un groupe de plantages
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Groupe de plantages
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CrashGroup' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/crashes/{crashGroupId}/occurrences:
+    get:
+      tags: [Plantages]
+      operationId: listCrashOccurrences
+      summary: Occurrences d'un groupe de plantages
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - name: crashGroupId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page d'occurrences
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/CrashOccurrence' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────── Audit ─────────────────────────
+  /api/v1/audit-log:
+    get:
+      tags: [Audit]
+      operationId: listAuditLog
+      summary: Journal d'audit
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: actor_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: action
+          in: query
+          schema: { type: string, example: deployment.approved }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Page d'entrées d'audit
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/AuditEntry' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ───────────────────────── Temps réel ─────────────────────────
+  /api/v1/stream:
+    get:
+      tags: [Temps réel]
+      operationId: streamEvents
+      summary: Flux Server-Sent Events (avancement des déploiements, état des appareils)
+      description: |
+        Flux `text/event-stream`. Chaque événement a un champ `event:` (type) et un `data:` JSON.
+        Types : `deployment.state_changed`, `deployment.stage_advanced`, `deployment.health_gate_tripped`,
+        `device.status_changed`, `device.update_reported`, `crash.group_created`.
+        Reprise possible via l'en-tête `Last-Event-ID`.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string }
+        - name: deployment_id
+          in: query
+          description: Restreindre aux événements d'un déploiement.
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Flux d'événements
+          content:
+            text/event-stream:
+              schema: { $ref: '#/components/schemas/StreamEvent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ───────────────────────── API appareils (mTLS) ─────────────────────────
+  /device/v1/enroll:
+    post:
+      tags: [API appareils]
+      operationId: deviceEnroll
+      summary: Enrôlement (jeton à usage unique + CSR)
+      description: |
+        Seul endpoint appareil sans certificat client : l'identité est prouvée par le jeton à usage unique.
+        Un jeton rejoué est refusé (401). Retourne le certificat signé par l'autorité de certification.
+      servers:
+        - url: https://bascule.example.org:8443
+      security: [{ enrollmentToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollRequest' }
+      responses:
+        '201':
+          description: Certificat signé
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /device/v1/checkin:
+    post:
+      tags: [API appareils]
+      operationId: deviceCheckin
+      summary: Check-in (version, état) et assignation éventuelle d'une mise à jour
+      security: [{ deviceMtls: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckinRequest' }
+      responses:
+        '200':
+          description: Réponse de check-in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckinResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /device/v1/update-report:
+    post:
+      tags: [API appareils]
+      operationId: deviceUpdateReport
+      summary: Rapport de mise à jour (succès, échec, retour arrière)
+      description: Idempotent. Deux envois avec la même `Idempotency-Key` produisent le même état et un seul comptage.
+      security: [{ deviceMtls: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateReport' }
+      responses:
+        '200':
+          description: Rapport déjà reçu (rejeu idempotent)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportAck' }
+        '202':
+          description: Rapport accepté
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportAck' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /device/v1/telemetry:
+    post:
+      tags: [API appareils]
+      operationId: deviceTelemetry
+      summary: Mesures périodiques
+      security: [{ deviceMtls: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TelemetryReport' }
+      responses:
+        '202':
+          description: Mesures acceptées
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportAck' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /device/v1/crash:
+    post:
+      tags: [API appareils]
+      operationId: deviceCrashReport
+      summary: Rapport de plantage (core dump + identifiant de build)
+      description: |
+        Taille maximale du core dump imposée (413 au-delà). Le serveur symbolise via `addr2line`
+        (sous-processus sans shell, délai maximal) puis regroupe par signature.
+      security: [{ deviceMtls: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CrashReport' }
+      responses:
+        '202':
+          description: Plantage accepté (symbolisation asynchrone)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportAck' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: bascule_session
+      description: Cookie de session `HttpOnly; Secure; SameSite`.
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: Jeton CSRF obligatoire sur toutes les routes qui modifient l'état.
+    deviceMtls:
+      type: mutualTLS
+      description: Certificat client émis par l'autorité de certification Bascule (port 8443).
+    enrollmentToken:
+      type: http
+      scheme: bearer
+      description: Jeton d'enrôlement à usage unique.
+
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      description: Curseur opaque retourné par `next_cursor`.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Search:
+      name: q
+      in: query
+      description: Recherche plein texte.
+      schema: { type: string, maxLength: 100 }
+    OrgId:
+      name: orgId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    GroupId:
+      name: groupId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ReleaseId:
+      name: releaseId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DeploymentId:
+      name: deploymentId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clé d'idempotence générée par l'appareil ; un rapport rejoué produit le même effet.
+      schema: { type: string, minLength: 8, maxLength: 128 }
+
+  responses:
+    BadRequest:
+      description: Requête invalide
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Non authentifié
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Rôle insuffisant ou accès inter-organisations refusé
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Ressource introuvable
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: Conflit (doublon, état incompatible)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidTransition:
+      description: Transition d'état invalide pour ce déploiement
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    PayloadTooLarge:
+      description: Corps trop volumineux
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unprocessable:
+      description: Entrée valide mais refusée (ex. signature invalide)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooManyRequests:
+      description: Limitation de débit atteinte
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    DeploymentTransitioned:
+      description: Transition effectuée
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Deployment' }
+
+  schemas:
+    Problem:
+      type: object
+      description: Erreur normalisée (RFC 9457).
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri-reference, example: 'https://bascule.example.org/errors/invalid-transition' }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        code:
+          type: string
+          description: Code d'erreur stable pour les clients.
+          example: deployment.invalid_transition
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
+
+    Page:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: {} }
+        next_cursor:
+          type: [string, 'null']
+          description: Absent ou nul s'il n'y a plus de page.
+
+    Role:
+      type: string
+      enum: [lecteur, technicien, ingenieur_firmware, approbateur, administrateur]
+
+    RegisterRequest:
+      type: object
+      required: [email, password, display_name]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password, minLength: 12, writeOnly: true }
+        display_name: { type: string, minLength: 1, maxLength: 100 }
+        organization_name: { type: string }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password, writeOnly: true }
+    Session:
+      type: object
+      required: [user, csrf_token]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    User:
+      type: object
+      required: [id, email, display_name, role, organization_id]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        display_name: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        organization_id: { type: string, format: uuid }
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+    UserInput:
+      type: object
+      required: [email, display_name, role]
+      properties:
+        email: { type: string, format: email }
+        display_name: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+
+    Organization:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+    OrganizationInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+
+    DeviceStatus:
+      type: string
+      enum: [en_attente, en_ligne, hors_ligne, silencieux, revoque]
+    Device:
+      type: object
+      required: [id, name, status]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        hardware_id: { type: string, description: Identifiant matériel (ex. MAC / eFuse) }
+        status: { $ref: '#/components/schemas/DeviceStatus' }
+        firmware_version: { type: string }
+        group_ids:
+          type: array
+          items: { type: string, format: uuid }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+        last_seen_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+    DeviceInput:
+      type: object
+      required: [name, hardware_id]
+      properties:
+        name: { type: string }
+        hardware_id: { type: string }
+        group_id: { type: string, format: uuid }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+
+    Group:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        device_count: { type: integer }
+    GroupInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string }
+
+    SignatureStatus:
+      type: string
+      enum: [valide, invalide, en_verification]
+    Release:
+      type: object
+      required: [id, version, signature_status]
+      properties:
+        id: { type: string, format: uuid }
+        version: { type: string }
+        build_id: { type: string }
+        notes: { type: string }
+        size_bytes: { type: integer }
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        signature_status: { $ref: '#/components/schemas/SignatureStatus' }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    DeploymentState:
+      type: string
+      enum: [brouillon, en_attente_approbation, en_cours, en_pause, termine, annule, echoue]
+    Stage:
+      type: object
+      required: [index, percentage]
+      properties:
+        index: { type: integer, minimum: 0 }
+        name: { type: string, example: canari }
+        percentage:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Un appareil est dans le palier si hash(device_id, deployment_id) mod 10000 < 100 × percentage.
+        min_confirmed_ratio:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Part des appareils du palier ayant confirmé avant de passer au suivant.
+        observation_window_seconds: { type: integer, minimum: 0 }
+    StageStatus:
+      allOf:
+        - $ref: '#/components/schemas/Stage'
+        - type: object
+          properties:
+            state:
+              type: string
+              enum: [a_venir, en_cours, valide, en_pause, echoue]
+            device_total: { type: integer }
+            device_confirmed: { type: integer }
+            device_failed: { type: integer }
+            started_at: { type: [string, 'null'], format: date-time }
+            completed_at: { type: [string, 'null'], format: date-time }
+    HealthThresholds:
+      type: object
+      description: Portes de santé. Valeurs par défaut à valider en équipe.
+      properties:
+        max_update_failure_rate: { type: number, minimum: 0, maximum: 1, default: 0.05 }
+        max_rollback_rate: { type: number, minimum: 0, maximum: 1 }
+        max_new_crash_groups: { type: integer, minimum: 0 }
+        silent_device_timeout_seconds: { type: integer, minimum: 1 }
+    HealthGateStatus:
+      type: object
+      required: [gate, status]
+      properties:
+        gate:
+          type: string
+          enum: [taux_echec, taux_retour_arriere, nouveaux_plantages, appareils_silencieux]
+        status: { type: string, enum: [vert, rouge, inconnu] }
+        value: { type: number }
+        threshold: { type: number }
+    Deployment:
+      type: object
+      required: [id, release_id, target_group_id, state, stages]
+      properties:
+        id: { type: string, format: uuid }
+        release_id: { type: string, format: uuid }
+        target_group_id: { type: string, format: uuid }
+        state: { $ref: '#/components/schemas/DeploymentState' }
+        stages:
+          type: array
+          items: { $ref: '#/components/schemas/StageStatus' }
+        current_stage: { type: [integer, 'null'] }
+        thresholds: { $ref: '#/components/schemas/HealthThresholds' }
+        health_gates:
+          type: array
+          items: { $ref: '#/components/schemas/HealthGateStatus' }
+        pause_reason: { type: [string, 'null'] }
+        created_by: { type: string, format: uuid }
+        approved_by: { type: [string, 'null'], format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DeploymentInput:
+      type: object
+      required: [release_id, target_group_id]
+      properties:
+        release_id: { type: string, format: uuid }
+        target_group_id: { type: string, format: uuid }
+        stages:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Stage' }
+          description: Par défaut canari (1 %), 10 %, 50 %, 100 %.
+        thresholds: { $ref: '#/components/schemas/HealthThresholds' }
+    Decision:
+      type: object
+      properties:
+        comment: { type: string, maxLength: 1000 }
+    DeploymentDeviceState:
+      type: string
+      enum: [en_attente, assigne, en_cours, confirme, echoue, retour_arriere, silencieux]
+    DeploymentDevice:
+      type: object
+      required: [device_id, state]
+      properties:
+        device_id: { type: string, format: uuid }
+        device_name: { type: string }
+        stage: { type: integer }
+        state: { $ref: '#/components/schemas/DeploymentDeviceState' }
+        failure_reason: { type: [string, 'null'] }
+        updated_at: { type: string, format: date-time }
+
+    CrashGroup:
+      type: object
+      required: [id, signature]
+      properties:
+        id: { type: string, format: uuid }
+        signature: { type: string, description: Signature calculée sur les premières frames normalisées. }
+        top_function: { type: string }
+        top_location: { type: string, example: 'main/wifi.c:142' }
+        occurrences: { type: integer }
+        affected_devices: { type: integer }
+        release_ids:
+          type: array
+          items: { type: string, format: uuid }
+        first_seen_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+    CrashFrame:
+      type: object
+      properties:
+        address: { type: string }
+        function: { type: string }
+        file: { type: string }
+        line: { type: integer }
+    CrashOccurrence:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        device_id: { type: string, format: uuid }
+        build_id: { type: string }
+        frames:
+          type: array
+          items: { $ref: '#/components/schemas/CrashFrame' }
+        received_at: { type: string, format: date-time }
+
+    AuditEntry:
+      type: object
+      required: [id, actor_id, action, occurred_at]
+      properties:
+        id: { type: string, format: uuid }
+        actor_id: { type: [string, 'null'], format: uuid, description: Nul pour une action système (ex. pause automatique). }
+        action: { type: string, example: deployment.paused }
+        target_type: { type: string }
+        target_id: { type: string, format: uuid }
+        details: { type: object, additionalProperties: true }
+        occurred_at: { type: string, format: date-time }
+
+    StreamEvent:
+      type: object
+      description: Charge utile `data:` d'un événement SSE ; le type est porté par le champ `event:`.
+      required: [type, occurred_at]
+      properties:
+        type:
+          type: string
+          enum:
+            - deployment.state_changed
+            - deployment.stage_advanced
+            - deployment.health_gate_tripped
+            - device.status_changed
+            - device.update_reported
+            - crash.group_created
+        occurred_at: { type: string, format: date-time }
+        deployment_id: { type: string, format: uuid }
+        device_id: { type: string, format: uuid }
+        data: { type: object, additionalProperties: true }
+
+    # ----- Appareils -----
+    EnrollRequest:
+      type: object
+      required: [csr, hardware_id]
+      properties:
+        csr: { type: string, description: Demande de certificat (CSR) au format PEM. }
+        hardware_id: { type: string }
+        firmware_version: { type: string }
+    EnrollResponse:
+      type: object
+      required: [device_id, certificate]
+      properties:
+        device_id: { type: string, format: uuid }
+        certificate: { type: string, description: Certificat client signé (PEM). }
+        ca_chain: { type: string, description: Chaîne de l'autorité de certification (PEM). }
+        expires_at: { type: string, format: date-time }
+    CheckinRequest:
+      type: object
+      required: [firmware_version, state]
+      properties:
+        firmware_version: { type: string }
+        build_id: { type: string }
+        state: { type: string, enum: [nominal, mise_a_jour, retour_arriere, degrade] }
+        uptime_seconds: { type: integer }
+        free_heap_bytes: { type: integer }
+    CheckinResponse:
+      type: object
+      required: [next_checkin_seconds]
+      properties:
+        next_checkin_seconds: { type: integer, minimum: 1 }
+        update: { $ref: '#/components/schemas/UpdateAssignment' }
+    UpdateAssignment:
+      type: object
+      description: Mise à jour assignée (absente si aucune).
+      required: [deployment_id, manifest, manifest_signature]
+      properties:
+        deployment_id: { type: string, format: uuid }
+        manifest:
+          type: object
+          description: Manifeste signé ; format à confirmer avec Arlen.
+          required: [version, url, sha256, size_bytes]
+          properties:
+            version: { type: string }
+            url: { type: string, format: uri }
+            sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+            size_bytes: { type: integer }
+        manifest_signature: { type: string, description: Signature du manifeste (base64). }
+    UpdateReport:
+      type: object
+      required: [deployment_id, outcome, from_version]
+      properties:
+        deployment_id: { type: string, format: uuid }
+        outcome: { type: string, enum: [succes, echec, retour_arriere] }
+        from_version: { type: string }
+        to_version: { type: string }
+        reason: { type: string, description: Raison en cas d'échec ou de retour arrière. }
+        reported_at: { type: string, format: date-time }
+    TelemetryReport:
+      type: object
+      required: [samples]
+      properties:
+        samples:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/TelemetrySample' }
+    TelemetrySample:
+      type: object
+      required: [timestamp]
+      properties:
+        timestamp: { type: string, format: date-time }
+        rssi_dbm: { type: integer }
+        free_heap_bytes: { type: integer }
+        temperature_c: { type: number }
+        uptime_seconds: { type: integer }
+        custom:
+          type: object
+          additionalProperties: { type: number }
+    CrashReport:
+      type: object
+      required: [build_id, core_dump]
+      properties:
+        build_id: { type: string }
+        firmware_version: { type: string }
+        core_dump:
+          type: string
+          contentEncoding: base64
+          description: Core dump encodé en base64 (taille maximale imposée par le serveur).
+        crashed_at: { type: string, format: date-time }
+    ReportAck:
+      type: object
+      required: [accepted]
+      properties:
+        accepted: { type: boolean }
+        duplicate:
+          type: boolean
+          description: Vrai si la clé d'idempotence a déjà été traitée.
