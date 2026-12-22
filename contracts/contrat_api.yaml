@@ -1137,6 +1137,78 @@ paths:
         '403': { $ref: '#/components/responses/DeviceForbidden' }
         '404': { $ref: '#/components/responses/UpdateNotAvailable' }
         '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
+  /device/v1/artifacts/{sha256}:
+    parameters:
+      - $ref: '#/components/parameters/ProtocolVersion'
+      - name: sha256
+        in: path
+        required: true
+        description: SHA-256 of the binary, read in the signed manifest (`artifact.sha256`).
+        schema: { $ref: '#/components/schemas/Sha256Hex' }
+    get:
+      tags: [API appareils]
+      operationId: deviceGetArtifact
+      summary: Download a firmware binary, whole or in parts
+      description: |
+        The address is the hash of the content, so the bytes behind it never change.
+
+        To resume after an interruption, the device asks for the missing bytes with `Range: bytes=<first>-`. It can also
+        download block by block with `Range: bytes=<first>-<last>`. Only one range per request is supported. When the
+        answer is 200 instead of 206, it carries the whole file and the device starts again from byte 0.
+
+        `HEAD` returns the same headers without the content. ESP-IDF sends it first when it downloads block by block.
+
+        On 404, the device gives up this update and waits for the next check-in. In all cases, it checks the SHA-256 of
+        the complete file against the signed manifest before it activates the image.
+      security: [{ deviceMtls: [] }]
+      parameters:
+        - name: Range
+          in: header
+          description: Bytes to send. The whole file when absent.
+          schema: { type: string, pattern: '^bytes=[0-9]+-[0-9]*$' }
+          example: bytes=524288-589823
+        - name: If-Range
+          in: header
+          description: ETag received with the first bytes. If it does not match, the server ignores `Range`.
+          schema: { type: string, pattern: '^"[a-f0-9]{64}"$' }
+      responses:
+        '200':
+          description: Whole binary
+          headers:
+            Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+            ETag: { $ref: '#/components/headers/ArtifactETag' }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '206':
+          description: Requested part of the binary
+          headers:
+            Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+            ETag: { $ref: '#/components/headers/ArtifactETag' }
+            Content-Range:
+              description: Position of the part, and size of the whole file.
+              required: true
+              schema: { type: string }
+              example: bytes 524288-589823/1245184
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '416':
+          description: |
+            The range starts after the end of the file. The device drops what it has stored and starts again from byte 0.
+            It does not ask when it already has every byte (`artifact.size`): it goes straight to the SHA-256 check. The
+            body has no defined format.
+          headers:
+            Content-Range:
+              description: Size of the whole file.
+              required: true
+              schema: { type: string }
+              example: 'bytes */1245184'
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/update-report:
     post:
       tags: [API appareils]
@@ -1287,6 +1359,16 @@ components:
         added; an incompatible change moves to `/device/v2` instead. It is a header because downloads have no body.
       schema: { type: integer, minimum: 1 }
       example: 1
+
+  headers:
+    AcceptRanges:
+      description: The server supports partial downloads.
+      required: true
+      schema: { type: string, const: bytes }
+    ArtifactETag:
+      description: SHA-256 of the binary between double quotes.
+      required: true
+      schema: { type: string, pattern: '^"[a-f0-9]{64}"$' }
 
   responses:
     BadRequest:
