@@ -1080,7 +1080,8 @@ paths:
     post:
       tags: [API appareils]
       operationId: deviceCheckin
-      summary: Check-in (version, état) et assignation éventuelle d'une mise à jour
+      summary: Send the periodic check-in and get the next action
+      description: The answer is `none`, or `update` with the ids of the update to fetch.
       security: [{ deviceMtls: [] }]
       parameters:
         - $ref: '#/components/parameters/ProtocolVersion'
@@ -1091,7 +1092,7 @@ paths:
             schema: { $ref: '#/components/schemas/CheckinRequest' }
       responses:
         '200':
-          description: Réponse de check-in
+          description: What the device has to do, and when to call again
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CheckinResponse' }
@@ -1670,6 +1671,16 @@ components:
         data: { type: object, additionalProperties: true }
 
     # ----- Appareils -----
+    Sha256Hex:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+      description: SHA-256 in lowercase hexadecimal.
+    FirmwareVersion:
+      type: string
+      maxLength: 31
+      pattern: '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+      description: Semantic version. An ESP-IDF image has room for 31 characters.
+      examples: ['1.2.0', '2.0.0-rc.1']
     ReportId:
       type: string
       format: uuid
@@ -1691,37 +1702,158 @@ components:
         certificate: { type: string, description: Certificat client signé (PEM). }
         ca_chain: { type: string, description: Chaîne de l'autorité de certification (PEM). }
         expires_at: { type: string, format: date-time }
+    OtaState:
+      type: string
+      description: |
+        What the update task is doing during the check-in. `pending_verify` means that a new image has booted and is
+        testing itself.
+      enum: [idle, downloading, verifying, installing, pending_verify]
+    ResetReason:
+      type: string
+      description: Cause of the last restart. `esp_reset_reason_t` of ESP-IDF in lowercase, without `ESP_RST_`.
+      enum:
+        - unknown
+        - poweron
+        - ext
+        - sw
+        - panic
+        - int_wdt
+        - task_wdt
+        - wdt
+        - deepsleep
+        - brownout
+        - sdio
+        - usb
+        - jtag
+        - efuse
+        - pwr_glitch
+        - cpu_lockup
+    UpdateErrorCode:
+      type: string
+      description: |
+        Why an update did not succeed.
+
+        Refused before the download:
+        - `E_SIG_INVALID`: wrong signature, or key unknown or not allowed for the channel of the device.
+        - `E_NOT_COMPATIBLE`: wrong model or hardware revision, running version below `min_from_version`, or image
+          larger than a slot.
+        - `E_SECVER_LOW`: `secure_version` is lower than the one stored in the device.
+        - `E_VERSION_LOW`: `version` is not higher than the running one, and `allow_downgrade` is not set.
+        - `E_SEQ_REPLAY`: `sequence` is lower than the last one accepted.
+        - `E_EXPIRED`: `expires_at` is past. Checked only when the clock is reliable.
+
+        Failed before the new image booted:
+        - `E_DOWNLOAD_FAILED`: the binary could not be downloaded.
+        - `E_FLASH_WRITE`: the binary could not be written to the flash memory.
+        - `E_HASH_MISMATCH`: the SHA-256 of the binary is not the one in the manifest.
+
+        Rolled back after the new image booted:
+        - `E_BOOT_CRASH`: the new image restarted before it confirmed itself.
+        - `E_HEALTH_TIMEOUT`: the new image did not confirm itself within `confirm_timeout_s`.
+      enum:
+        - E_SIG_INVALID
+        - E_NOT_COMPATIBLE
+        - E_SECVER_LOW
+        - E_VERSION_LOW
+        - E_SEQ_REPLAY
+        - E_EXPIRED
+        - E_DOWNLOAD_FAILED
+        - E_FLASH_WRITE
+        - E_HASH_MISMATCH
+        - E_BOOT_CRASH
+        - E_HEALTH_TIMEOUT
     CheckinRequest:
       type: object
-      required: [firmware_version, state]
+      description: The device is identified by its certificate, so the body carries no device id.
+      required:
+        - report_id
+        - current_version
+        - build
+        - app_elf_sha256
+        - secure_version
+        - ota_state
+        - reset_reason
+        - uptime_s
+        - heap_free_min
+        - rssi
+        - wifi_reconnects
       properties:
-        firmware_version: { type: string }
-        build_id: { type: string }
-        state: { type: string, enum: [nominal, mise_a_jour, retour_arriere, degrade] }
-        uptime_seconds: { type: integer }
-        free_heap_bytes: { type: integer }
+        report_id: { $ref: '#/components/schemas/ReportId' }
+        current_version: { $ref: '#/components/schemas/FirmwareVersion' }
+        build: { type: integer, minimum: 0, description: Build number of the running image. }
+        app_elf_sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+          description: SHA-256 of the application ELF, stored in the image by ESP-IDF. Identifies the exact code running.
+        secure_version:
+          type: integer
+          minimum: 0
+          description: Anti-rollback counter of the running image. Not the release version.
+        ota_state: { $ref: '#/components/schemas/OtaState' }
+        reset_reason: { $ref: '#/components/schemas/ResetReason' }
+        uptime_s: { type: integer, minimum: 0, description: Seconds since the last restart. }
+        heap_free_min:
+          type: integer
+          minimum: 0
+          description: Lowest amount of free heap since the last restart, in bytes.
+        rssi: { type: integer, minimum: -128, maximum: 0, description: Strength of the Wi-Fi signal in dBm. }
+        wifi_reconnects: { type: integer, minimum: 0, description: Wi-Fi reconnections since the last restart. }
+        last_error_code:
+          $ref: '#/components/schemas/UpdateErrorCode'
+          description: Error of the last update that did not succeed. Absent when there is none.
+        payload:
+          type: object
+          description: Measures of the demo application, by name.
+          additionalProperties: { type: number }
+      examples:
+        - report_id: 0c9e4a52-7d1b-4f0e-9a63-5b8f2e7c1d34
+          current_version: 1.1.0
+          build: 55
+          app_elf_sha256: be91a043256c6c835b5fac4fd2f5a470f2471b3ba9ecee067bd4791f0e7aae0c
+          secure_version: 3
+          ota_state: idle
+          reset_reason: poweron
+          uptime_s: 86400
+          heap_free_min: 143200
+          rssi: -61
+          wifi_reconnects: 2
+          payload: { temperature_c: 21.4 }
     CheckinResponse:
       type: object
-      required: [next_checkin_seconds]
+      description: |
+        `deployment_id`, `manifest_id` and `confirm_timeout_s` are present when `action` is `update`. The same update is
+        offered at every check-in until the device reports a final state, so a device that lost power can resume it.
+        A device ignores the fields it does not know, and treats an unknown action as `none`.
+      required: [server_time, poll_after_s, action]
       properties:
-        next_checkin_seconds: { type: integer, minimum: 1 }
-        update: { $ref: '#/components/schemas/UpdateAssignment' }
-    UpdateAssignment:
-      type: object
-      description: Mise à jour assignée (absente si aucune).
-      required: [deployment_id, manifest, manifest_signature]
-      properties:
-        deployment_id: { type: string, format: uuid }
-        manifest:
-          type: object
-          description: Manifeste signé ; format à confirmer avec Arlen.
-          required: [version, url, sha256, size_bytes]
-          properties:
-            version: { type: string }
-            url: { type: string, format: uri }
-            sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
-            size_bytes: { type: integer }
-        manifest_signature: { type: string, description: Signature du manifeste (base64). }
+        server_time: { type: string, format: date-time, description: Server clock in UTC. }
+        poll_after_s:
+          type: integer
+          minimum: 5
+          maximum: 86400
+          description: Seconds before the next check-in. The device adds its own jitter.
+        action: { type: string, enum: [none, update] }
+        deployment_id: { type: string, format: uuid, description: To repeat in every update report. }
+        manifest_id: { type: string, format: uuid, description: Signed manifest to fetch. }
+        confirm_timeout_s:
+          type: integer
+          minimum: 10
+          maximum: 600
+          description: Seconds the new image has to confirm itself after it boots. Past that, the device rolls back.
+      if:
+        properties:
+          action: { const: update }
+      then:
+        required: [deployment_id, manifest_id, confirm_timeout_s]
+      examples:
+        - server_time: '2026-12-22T10:00:02Z'
+          poll_after_s: 900
+          action: none
+        - server_time: '2026-12-22T10:15:07Z'
+          poll_after_s: 900
+          action: update
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          manifest_id: 6f0f7c3a-1b7c-4c63-9b62-0a53c7d5f1a1
+          confirm_timeout_s: 60
     UpdateReport:
       type: object
       required: [report_id, deployment_id, outcome, from_version]
