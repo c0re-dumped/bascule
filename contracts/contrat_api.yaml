@@ -654,8 +654,11 @@ paths:
     post:
       tags: [Releases]
       operationId: createRelease
-      summary: Créer une release (envoi du binaire et des métadonnées)
-      description: Une image non signée ou à signature invalide est refusée.
+      summary: Create a release from a binary and its signed manifest
+      description: |
+        The manifest and its signature come from fo-sign. The server checks the signature with the public key named by
+        `key_id` in the manifest, then that `artifact` matches the binary (and the ELF, when it is sent). Otherwise it
+        answers 422 and stores nothing. The version and the build are read from the manifest.
       security: [{ cookieAuth: [], csrfToken: [] }]
       requestBody:
         required: true
@@ -663,14 +666,13 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [version, binary, signature]
+              required: [binary, manifest, manifest_signature]
               properties:
-                version: { type: string, description: Version sémantique, example: 1.4.0 }
                 notes: { type: string }
-                build_id: { type: string, description: Identifiant de build (pour la symbolisation) }
                 binary: { type: string, format: binary }
                 elf: { type: string, format: binary, description: Exécutable avec symboles (pipeline des plantages) }
-                signature: { type: string, format: binary }
+                manifest: { type: string, format: binary, description: Exact bytes signed by fo-sign. }
+                manifest_signature: { type: string, format: binary, description: Raw signature of 64 bytes. }
       responses:
         '201':
           description: Release créée
@@ -1100,6 +1102,41 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/DeviceForbidden' }
         '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
+  /device/v1/manifests/{manifestId}:
+    parameters:
+      - $ref: '#/components/parameters/ProtocolVersion'
+      - name: manifestId
+        in: path
+        required: true
+        description: The `manifest_id` received in the check-in answer.
+        schema: { type: string, format: uuid }
+    get:
+      tags: [API appareils]
+      operationId: deviceGetManifest
+      summary: Signed manifest of the assigned update
+      description: |
+        The manifest is written and signed offline with fo-sign. The server stores and sends its exact bytes, and
+        cannot sign one itself.
+
+        The device works in this order:
+        1. it finds the public key named by `key_id` among those compiled into its firmware;
+        2. it checks the signature over the decoded bytes, before reading them as JSON;
+        3. it reads the manifest and applies the rules listed in `UpdateErrorCode`;
+        4. it downloads the binary only if every rule passes.
+
+        On 404, the device gives up this update and waits for the next check-in.
+      security: [{ deviceMtls: [] }]
+      responses:
+        '200':
+          description: Manifest and its signature
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SignedManifest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/update-report:
     post:
       tags: [API appareils]
@@ -1312,6 +1349,13 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/DeviceProblem' }
+    UpdateNotAvailable:
+      description: |
+        `update.not_available`: the manifest, binary or deployment does not exist, or is not assigned to this device.
+        The answer does not say which, so a device learns nothing about the others.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
     DeviceTooManyRequests:
       description: "`rate_limited`: too many requests. The device waits for `Retry-After` before it tries again."
       headers:
@@ -1360,6 +1404,7 @@ components:
         - request.invalid
         - device.revoked
         - rate_limited
+        - update.not_available
     DeviceProblem:
       description: Error of the device API. Same format as `Problem`, with a mandatory `code` from `DeviceErrorCode`.
       allOf:
@@ -1854,6 +1899,131 @@ components:
           deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
           manifest_id: 6f0f7c3a-1b7c-4c63-9b62-0a53c7d5f1a1
           confirm_timeout_s: 60
+    ReleaseManifest:
+      type: object
+      description: Describes one release. The rules that a device checks before it downloads are in `UpdateErrorCode`.
+      required:
+        - schema
+        - manifest_id
+        - sequence
+        - org
+        - model
+        - hw_revisions
+        - version
+        - build
+        - channel
+        - secure_version
+        - artifact
+        - issued_at
+        - expires_at
+        - key_id
+      properties:
+        schema: { type: integer, const: 1, description: Version of the manifest format. }
+        manifest_id: { type: string, format: uuid }
+        sequence:
+          type: integer
+          minimum: 1
+          description: Grows with each manifest signed for a model, so that an old one cannot be replayed.
+        org: { type: string, pattern: '^[a-z0-9-]{1,32}$', description: Organization that publishes the release. }
+        model: { type: string, pattern: '^[a-z0-9-]{1,32}$', description: Device model the image is built for. }
+        hw_revisions:
+          type: array
+          description: Hardware revisions the image supports.
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, pattern: '^[A-Za-z0-9._-]{1,16}$' }
+        version: { $ref: '#/components/schemas/FirmwareVersion' }
+        build: { type: integer, minimum: 0, description: Build number of the image. }
+        channel: { type: string, enum: [dev, beta, stable] }
+        secure_version:
+          type: integer
+          minimum: 0
+          description: Anti-rollback counter. Raised only when a security flaw makes the older images unacceptable.
+        min_from_version:
+          $ref: '#/components/schemas/FirmwareVersion'
+          description: Lowest running version that can install this release. Absent when there is no limit.
+        allow_downgrade:
+          type: boolean
+          default: false
+          description: Allows a version that is not higher than the running one. `secure_version` still applies.
+        artifact:
+          type: object
+          required: [size, sha256, elf_sha256]
+          properties:
+            size: { type: integer, minimum: 1, description: Size of the binary in bytes. }
+            sha256:
+              $ref: '#/components/schemas/Sha256Hex'
+              description: SHA-256 of the binary.
+            elf_sha256:
+              $ref: '#/components/schemas/Sha256Hex'
+              description: SHA-256 of the ELF. The new image sends it as `app_elf_sha256` in its check-ins.
+        issued_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        key_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+          description: Key that signed the manifest. Must be the `key_id` sent with the signature.
+      examples:
+        - schema: 1
+          manifest_id: 6f0f7c3a-1b7c-4c63-9b62-0a53c7d5f1a1
+          sequence: 42
+          org: demo-org
+          model: esp32c6-demo
+          hw_revisions: [A, B]
+          version: 1.2.0
+          build: 57
+          channel: dev
+          secure_version: 3
+          min_from_version: 1.0.0
+          artifact:
+            size: 1245184
+            sha256: ce2dadf35264a053b6d7638d7595fa9673ed6db0d1d25ef64f60fb15e6bbce3d
+            elf_sha256: 488835a24401f29ff5b2650a45d2936c9f3d5fd4034cd89df097f108e0889278
+          issued_at: '2026-12-22T09:30:00Z'
+          expires_at: '2027-03-22T09:30:00Z'
+          key_id: dev-example-2026
+    ManifestSignature:
+      type: object
+      description: Detached signature of the exact bytes of the manifest.
+      required: [algorithm, key_id, value]
+      properties:
+        algorithm: { type: string, enum: [ecdsa-p256-sha256] }
+        key_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+          description: Public key to use, among those compiled into the firmware.
+        value:
+          type: string
+          contentEncoding: base64
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+          description: 64 raw bytes in standard base64. r then s, 32 bytes each, big-endian. Not the DER form.
+    SignedManifest:
+      type: object
+      description: |
+        The example is really signed with a throwaway key, and can be used to test a verifier. Public key, as a
+        compressed point: `020748e31c7bb1660ea4e7415106b7361d7f458b42b1dbcb6f209dd2dfbac865ff`.
+      required: [manifest, manifest_signature]
+      properties:
+        manifest:
+          type: string
+          contentEncoding: base64
+          contentMediaType: application/json
+          contentSchema: { $ref: '#/components/schemas/ReleaseManifest' }
+          maxLength: 4096
+          description: Exact signed bytes of the manifest, in standard base64 with padding.
+        manifest_signature: { $ref: '#/components/schemas/ManifestSignature' }
+      examples:
+        - manifest: "eyJzY2hlbWEiOjEsIm1hbmlmZXN0X2lkIjoiNmYwZjdjM2EtMWI3Yy00YzYzLTliNjItMGE1M2M3ZDVmMWExIiwic2VxdWVuY2Ui\
+            OjQyLCJvcmciOiJkZW1vLW9yZyIsIm1vZGVsIjoiZXNwMzJjNi1kZW1vIiwiaHdfcmV2aXNpb25zIjpbIkEiLCJCIl0sInZlcnNp\
+            b24iOiIxLjIuMCIsImJ1aWxkIjo1NywiY2hhbm5lbCI6ImRldiIsInNlY3VyZV92ZXJzaW9uIjozLCJtaW5fZnJvbV92ZXJzaW9u\
+            IjoiMS4wLjAiLCJhcnRpZmFjdCI6eyJzaXplIjoxMjQ1MTg0LCJzaGEyNTYiOiJjZTJkYWRmMzUyNjRhMDUzYjZkNzYzOGQ3NTk1\
+            ZmE5NjczZWQ2ZGIwZDFkMjVlZjY0ZjYwZmIxNWU2YmJjZTNkIiwiZWxmX3NoYTI1NiI6IjQ4ODgzNWEyNDQwMWYyOWZmNWIyNjUw\
+            YTQ1ZDI5MzZjOWYzZDVmZDQwMzRjZDg5ZGYwOTdmMTA4ZTA4ODkyNzgifSwiaXNzdWVkX2F0IjoiMjAyNi0xMi0yMlQwOTozMDow\
+            MFoiLCJleHBpcmVzX2F0IjoiMjAyNy0wMy0yMlQwOTozMDowMFoiLCJrZXlfaWQiOiJkZXYtZXhhbXBsZS0yMDI2In0="
+          manifest_signature:
+            algorithm: ecdsa-p256-sha256
+            key_id: dev-example-2026
+            value: n5DtqQYcQ4+BFBIK+wMGoDN7j4V6x8duGTvKxhxe/vxnBtEPJcZGnSjwIEQLQLBRHe7/C9FdhOdxJg2asy7BGg==
     UpdateReport:
       type: object
       required: [report_id, deployment_id, outcome, from_version]
