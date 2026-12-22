@@ -15,7 +15,8 @@ info:
     - JSON, dates ISO 8601 en UTC.
     - Erreurs normalisées `application/problem+json` (RFC 9457).
     - Pagination par curseur (`cursor`, `limit`, réponse `next_cursor`).
-    - Rapports appareils idempotents via l'en-tête `Idempotency-Key`.
+    - Rapports appareils idempotents via le champ `report_id` du corps.
+    - Version du protocole appareil dans l'en-tête `Bascule-Protocol-Version` (toutes les routes `/device/v1`).
     - Après le jalon J1 (22 novembre) : aucun changement incompatible sans nouvelle version de l'API.
   license:
     name: Propriétaire - équipe Core Dumped
@@ -1059,6 +1060,8 @@ paths:
       servers:
         - url: https://bascule.example.org:8443
       security: [{ enrollmentToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1070,15 +1073,17 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/EnrollResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/checkin:
     post:
       tags: [API appareils]
       operationId: deviceCheckin
       summary: Check-in (version, état) et assignation éventuelle d'une mise à jour
       security: [{ deviceMtls: [] }]
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1090,18 +1095,19 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CheckinResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/update-report:
     post:
       tags: [API appareils]
       operationId: deviceUpdateReport
       summary: Rapport de mise à jour (succès, échec, retour arrière)
-      description: Idempotent. Deux envois avec la même `Idempotency-Key` produisent le même état et un seul comptage.
+      description: Idempotent. Deux envois avec le même `report_id` produisent le même état et un seul comptage.
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1118,9 +1124,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/telemetry:
     post:
       tags: [API appareils]
@@ -1128,7 +1136,7 @@ paths:
       summary: Mesures périodiques
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1140,9 +1148,10 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/crash:
     post:
       tags: [API appareils]
@@ -1153,7 +1162,7 @@ paths:
         (sous-processus sans shell, délai maximal) puis regroupe par signature.
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1165,9 +1174,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
 
 components:
   securitySchemes:
@@ -1229,12 +1240,15 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    IdempotencyKey:
-      name: Idempotency-Key
+    ProtocolVersion:
+      name: Bascule-Protocol-Version
       in: header
       required: true
-      description: Clé d'idempotence générée par l'appareil ; un rapport rejoué produit le même effet.
-      schema: { type: string, minLength: 8, maxLength: 128 }
+      description: |
+        Revision of the `/device/v1` protocol that the firmware implements. It grows when routes or fields are
+        added; an incompatible change moves to `/device/v2` instead. It is a header because downloads have no body.
+      schema: { type: integer, minimum: 1 }
+      example: 1
 
   responses:
     BadRequest:
@@ -1285,6 +1299,27 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
+    DeviceBadRequest:
+      description: |
+        The request cannot be processed as it is. `protocol.missing_version` and `protocol.unsupported` concern the
+        `Bascule-Protocol-Version` header; `request.invalid` covers any other header, parameter or body.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    DeviceForbidden:
+      description: "`device.revoked`: the certificate of the device has been revoked."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    DeviceTooManyRequests:
+      description: "`rate_limited`: too many requests. The device waits for `Retry-After` before it tries again."
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
     DeploymentTransitioned:
       description: Transition effectuée
       content:
@@ -1314,6 +1349,29 @@ components:
             properties:
               field: { type: string }
               message: { type: string }
+    DeviceErrorCode:
+      type: string
+      description: |
+        Stable error codes of the device API. A device that receives a code it does not know relies on the HTTP status.
+      enum:
+        - protocol.missing_version
+        - protocol.unsupported
+        - request.invalid
+        - device.revoked
+        - rate_limited
+    DeviceProblem:
+      description: Error of the device API. Same format as `Problem`, with a mandatory `code` from `DeviceErrorCode`.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [code]
+          properties:
+            code: { $ref: '#/components/schemas/DeviceErrorCode' }
+      examples:
+        - type: https://bascule.example.org/errors/protocol-unsupported
+          title: Unsupported protocol version
+          status: 400
+          code: protocol.unsupported
 
     Page:
       type: object
@@ -1612,6 +1670,12 @@ components:
         data: { type: object, additionalProperties: true }
 
     # ----- Appareils -----
+    ReportId:
+      type: string
+      format: uuid
+      description: |
+        UUID v4 generated by the device for each report, and kept when the same report is sent again. The server
+        counts a `report_id` once per device: a repeat has no side effect.
     EnrollRequest:
       type: object
       required: [csr, hardware_id]
@@ -1660,8 +1724,9 @@ components:
         manifest_signature: { type: string, description: Signature du manifeste (base64). }
     UpdateReport:
       type: object
-      required: [deployment_id, outcome, from_version]
+      required: [report_id, deployment_id, outcome, from_version]
       properties:
+        report_id: { $ref: '#/components/schemas/ReportId' }
         deployment_id: { type: string, format: uuid }
         outcome: { type: string, enum: [succes, echec, retour_arriere] }
         from_version: { type: string }
@@ -1670,8 +1735,9 @@ components:
         reported_at: { type: string, format: date-time }
     TelemetryReport:
       type: object
-      required: [samples]
+      required: [report_id, samples]
       properties:
+        report_id: { $ref: '#/components/schemas/ReportId' }
         samples:
           type: array
           minItems: 1
@@ -1691,8 +1757,9 @@ components:
           additionalProperties: { type: number }
     CrashReport:
       type: object
-      required: [build_id, core_dump]
+      required: [report_id, build_id, core_dump]
       properties:
+        report_id: { $ref: '#/components/schemas/ReportId' }
         build_id: { type: string }
         firmware_version: { type: string }
         core_dump:
@@ -1707,4 +1774,4 @@ components:
         accepted: { type: boolean }
         duplicate:
           type: boolean
-          description: Vrai si la clé d'idempotence a déjà été traitée.
+          description: Vrai si ce `report_id` a déjà été traité.
