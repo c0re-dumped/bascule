@@ -1213,8 +1213,13 @@ paths:
     post:
       tags: [API appareils]
       operationId: deviceUpdateReport
-      summary: Rapport de mise à jour (succès, échec, retour arrière)
-      description: Idempotent. Deux envois avec le même `report_id` produisent le même état et un seul comptage.
+      summary: Report a step of the update
+      description: |
+        Sent each time the update changes state. The server accepts any step until the update is finished, because a
+        power cut makes the device start again from `downloading`, and a report can be lost.
+
+        Without an answer, or on 429 or 5xx, the device sends the same report again later, with the same `report_id`.
+        On any other error, it drops the report.
       security: [{ deviceMtls: [] }]
       parameters:
         - $ref: '#/components/parameters/ProtocolVersion'
@@ -1225,19 +1230,20 @@ paths:
             schema: { $ref: '#/components/schemas/UpdateReport' }
       responses:
         '200':
-          description: Rapport déjà reçu (rejeu idempotent)
+          description: Report already received. Nothing changes.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
         '202':
-          description: Rapport accepté
+          description: Report recorded
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
         '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/DeviceForbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '409': { $ref: '#/components/responses/UpdateFinished' }
         '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/telemetry:
     post:
@@ -1438,6 +1444,11 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/DeviceProblem' }
+    UpdateFinished:
+      description: "`update.already_finished`: this update already has a final state, so the report is not recorded."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
     DeviceTooManyRequests:
       description: "`rate_limited`: too many requests. The device waits for `Retry-After` before it tries again."
       headers:
@@ -1487,6 +1498,7 @@ components:
         - device.revoked
         - rate_limited
         - update.not_available
+        - update.already_finished
     DeviceProblem:
       description: Error of the device API. Same format as `Problem`, with a mandatory `code` from `DeviceErrorCode`.
       allOf:
@@ -2106,17 +2118,38 @@ components:
             algorithm: ecdsa-p256-sha256
             key_id: dev-example-2026
             value: n5DtqQYcQ4+BFBIK+wMGoDN7j4V6x8duGTvKxhxe/vxnBtEPJcZGnSjwIEQLQLBRHe7/C9FdhOdxJg2asy7BGg==
+    UpdateState:
+      type: string
+      description: |
+        Step of an update. The usual order is `downloading`, `verifying`, `installing`, `pending_verify` (the new image
+        has booted and is testing itself), `succeeded` (it has confirmed itself). Two other states can follow any step:
+        - `failed`: the update stopped before the new image booted, and the device still runs the old one;
+        - `rolled_back`: the new image booted but did not confirm itself, and the device went back to the old one.
+
+        `succeeded`, `failed` and `rolled_back` are final.
+      enum: [downloading, verifying, installing, pending_verify, succeeded, failed, rolled_back]
     UpdateReport:
       type: object
-      required: [report_id, deployment_id, outcome, from_version]
+      description: One step of an update. `error_code` is present when `state` is `failed` or `rolled_back`.
+      required: [report_id, deployment_id, state]
       properties:
         report_id: { $ref: '#/components/schemas/ReportId' }
-        deployment_id: { type: string, format: uuid }
-        outcome: { type: string, enum: [succes, echec, retour_arriere] }
-        from_version: { type: string }
-        to_version: { type: string }
-        reason: { type: string, description: Raison en cas d'échec ou de retour arrière. }
-        reported_at: { type: string, format: date-time }
+        deployment_id: { type: string, format: uuid, description: The one received in the check-in answer. }
+        state: { $ref: '#/components/schemas/UpdateState' }
+        error_code: { $ref: '#/components/schemas/UpdateErrorCode' }
+      if:
+        properties:
+          state: { enum: [failed, rolled_back] }
+      then:
+        required: [error_code]
+      examples:
+        - report_id: 5e2b8c1f-94d7-4a3e-8f60-c7d1a9b2e463
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          state: downloading
+        - report_id: a47f3d90-1c5e-4b28-9e7a-2f6b8d0c5e19
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          state: failed
+          error_code: E_HASH_MISMATCH
     TelemetryReport:
       type: object
       required: [report_id, samples]
