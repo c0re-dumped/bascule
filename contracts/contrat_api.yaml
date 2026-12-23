@@ -15,7 +15,8 @@ info:
     - JSON, dates ISO 8601 en UTC.
     - Erreurs normalisées `application/problem+json` (RFC 9457).
     - Pagination par curseur (`cursor`, `limit`, réponse `next_cursor`).
-    - Rapports appareils idempotents via l'en-tête `Idempotency-Key`.
+    - Rapports appareils idempotents via le champ `report_id` du corps.
+    - Version du protocole appareil dans l'en-tête `Bascule-Protocol-Version` (toutes les routes `/device/v1`).
     - Après le jalon J1 (22 novembre) : aucun changement incompatible sans nouvelle version de l'API.
   license:
     name: Propriétaire - équipe Core Dumped
@@ -653,8 +654,11 @@ paths:
     post:
       tags: [Releases]
       operationId: createRelease
-      summary: Créer une release (envoi du binaire et des métadonnées)
-      description: Une image non signée ou à signature invalide est refusée.
+      summary: Create a release from a binary and its signed manifest
+      description: |
+        The manifest and its signature come from fo-sign. The server checks the signature with the public key named by
+        `key_id` in the manifest, then that `artifact` matches the binary (and the ELF, when it is sent). Otherwise it
+        answers 422 and stores nothing. The version and the build are read from the manifest.
       security: [{ cookieAuth: [], csrfToken: [] }]
       requestBody:
         required: true
@@ -662,14 +666,13 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [version, binary, signature]
+              required: [binary, manifest, manifest_signature]
               properties:
-                version: { type: string, description: Version sémantique, example: 1.4.0 }
                 notes: { type: string }
-                build_id: { type: string, description: Identifiant de build (pour la symbolisation) }
                 binary: { type: string, format: binary }
                 elf: { type: string, format: binary, description: Exécutable avec symboles (pipeline des plantages) }
-                signature: { type: string, format: binary }
+                manifest: { type: string, format: binary, description: Exact bytes signed by fo-sign. }
+                manifest_signature: { type: string, format: binary, description: Raw signature of 64 bytes. }
       responses:
         '201':
           description: Release créée
@@ -1059,6 +1062,8 @@ paths:
       servers:
         - url: https://bascule.example.org:8443
       security: [{ enrollmentToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1070,15 +1075,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/EnrollResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/checkin:
     post:
       tags: [API appareils]
       operationId: deviceCheckin
-      summary: Check-in (version, état) et assignation éventuelle d'une mise à jour
+      summary: Send the periodic check-in and get the next action
+      description: The answer is `none`, or `update` with the ids of the update to fetch.
       security: [{ deviceMtls: [] }]
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1086,22 +1094,135 @@ paths:
             schema: { $ref: '#/components/schemas/CheckinRequest' }
       responses:
         '200':
-          description: Réponse de check-in
+          description: What the device has to do, and when to call again
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CheckinResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
+  /device/v1/manifests/{manifestId}:
+    parameters:
+      - $ref: '#/components/parameters/ProtocolVersion'
+      - name: manifestId
+        in: path
+        required: true
+        description: The `manifest_id` received in the check-in answer.
+        schema: { type: string, format: uuid }
+    get:
+      tags: [API appareils]
+      operationId: deviceGetManifest
+      summary: Signed manifest of the assigned update
+      description: |
+        The manifest is written and signed offline with fo-sign. The server stores and sends its exact bytes, and
+        cannot sign one itself.
+
+        The device works in this order:
+        1. it finds the public key named by `key_id` among those compiled into its firmware;
+        2. it checks the signature over the decoded bytes, before reading them as JSON;
+        3. it reads the manifest and applies the rules listed in `UpdateErrorCode`;
+        4. it downloads the binary only if every rule passes.
+
+        On 404, the device gives up this update and waits for the next check-in.
+      security: [{ deviceMtls: [] }]
+      responses:
+        '200':
+          description: Manifest and its signature
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SignedManifest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
+  /device/v1/artifacts/{sha256}:
+    parameters:
+      - $ref: '#/components/parameters/ProtocolVersion'
+      - name: sha256
+        in: path
+        required: true
+        description: SHA-256 of the binary, read in the signed manifest (`artifact.sha256`).
+        schema: { $ref: '#/components/schemas/Sha256Hex' }
+    get:
+      tags: [API appareils]
+      operationId: deviceGetArtifact
+      summary: Download a firmware binary, whole or in parts
+      description: |
+        The address is the hash of the content, so the bytes behind it never change.
+
+        To resume after an interruption, the device asks for the missing bytes with `Range: bytes=<first>-`. It can also
+        download block by block with `Range: bytes=<first>-<last>`. Only one range per request is supported. When the
+        answer is 200 instead of 206, it carries the whole file and the device starts again from byte 0.
+
+        `HEAD` returns the same headers without the content. ESP-IDF sends it first when it downloads block by block.
+
+        On 404, the device gives up this update and waits for the next check-in. In all cases, it checks the SHA-256 of
+        the complete file against the signed manifest before it activates the image.
+      security: [{ deviceMtls: [] }]
+      parameters:
+        - name: Range
+          in: header
+          description: Bytes to send. The whole file when absent.
+          schema: { type: string, pattern: '^bytes=[0-9]+-[0-9]*$' }
+          example: bytes=524288-589823
+        - name: If-Range
+          in: header
+          description: ETag received with the first bytes. If it does not match, the server ignores `Range`.
+          schema: { type: string, pattern: '^"[a-f0-9]{64}"$' }
+      responses:
+        '200':
+          description: Whole binary
+          headers:
+            Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+            ETag: { $ref: '#/components/headers/ArtifactETag' }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '206':
+          description: Requested part of the binary
+          headers:
+            Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+            ETag: { $ref: '#/components/headers/ArtifactETag' }
+            Content-Range:
+              description: Position of the part, and size of the whole file.
+              required: true
+              schema: { type: string }
+              example: bytes 524288-589823/1245184
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '416':
+          description: |
+            The range starts after the end of the file. The device drops what it has stored and starts again from byte 0.
+            It does not ask when it already has every byte (`artifact.size`): it goes straight to the SHA-256 check. The
+            body has no defined format.
+          headers:
+            Content-Range:
+              description: Size of the whole file.
+              required: true
+              schema: { type: string }
+              example: 'bytes */1245184'
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/update-report:
     post:
       tags: [API appareils]
       operationId: deviceUpdateReport
-      summary: Rapport de mise à jour (succès, échec, retour arrière)
-      description: Idempotent. Deux envois avec la même `Idempotency-Key` produisent le même état et un seul comptage.
+      summary: Report a step of the update
+      description: |
+        Sent each time the update changes state. The server accepts any step until the update is finished, because a
+        power cut makes the device start again from `downloading`, and a report can be lost.
+
+        Without an answer, or on 429 or 5xx, the device sends the same report again later, with the same `report_id`.
+        On any other error, it drops the report.
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1109,18 +1230,21 @@ paths:
             schema: { $ref: '#/components/schemas/UpdateReport' }
       responses:
         '200':
-          description: Rapport déjà reçu (rejeu idempotent)
+          description: Report already received. Nothing changes.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
         '202':
-          description: Rapport accepté
+          description: Report recorded
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '404': { $ref: '#/components/responses/UpdateNotAvailable' }
+        '409': { $ref: '#/components/responses/UpdateFinished' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/telemetry:
     post:
       tags: [API appareils]
@@ -1128,7 +1252,7 @@ paths:
       summary: Mesures périodiques
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1140,9 +1264,10 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
   /device/v1/crash:
     post:
       tags: [API appareils]
@@ -1153,7 +1278,7 @@ paths:
         (sous-processus sans shell, délai maximal) puis regroupe par signature.
       security: [{ deviceMtls: [] }]
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProtocolVersion'
       requestBody:
         required: true
         content:
@@ -1165,9 +1290,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportAck' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400': { $ref: '#/components/responses/DeviceBadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceForbidden' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/DeviceTooManyRequests' }
 
 components:
   securitySchemes:
@@ -1229,12 +1356,25 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
-    IdempotencyKey:
-      name: Idempotency-Key
+    ProtocolVersion:
+      name: Bascule-Protocol-Version
       in: header
       required: true
-      description: Clé d'idempotence générée par l'appareil ; un rapport rejoué produit le même effet.
-      schema: { type: string, minLength: 8, maxLength: 128 }
+      description: |
+        Revision of the `/device/v1` protocol that the firmware implements. It grows when routes or fields are
+        added; an incompatible change moves to `/device/v2` instead. It is a header because downloads have no body.
+      schema: { type: integer, minimum: 1 }
+      example: 1
+
+  headers:
+    AcceptRanges:
+      description: The server supports partial downloads.
+      required: true
+      schema: { type: string, const: bytes }
+    ArtifactETag:
+      description: SHA-256 of the binary between double quotes.
+      required: true
+      schema: { type: string, pattern: '^"[a-f0-9]{64}"$' }
 
   responses:
     BadRequest:
@@ -1285,6 +1425,39 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
+    DeviceBadRequest:
+      description: |
+        The request cannot be processed as it is. `protocol.missing_version` and `protocol.unsupported` concern the
+        `Bascule-Protocol-Version` header; `request.invalid` covers any other header, parameter or body.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    DeviceForbidden:
+      description: "`device.revoked`: the certificate of the device has been revoked."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    UpdateNotAvailable:
+      description: |
+        `update.not_available`: the manifest, binary or deployment does not exist, or is not assigned to this device.
+        The answer does not say which, so a device learns nothing about the others.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    UpdateFinished:
+      description: "`update.already_finished`: this update already has a final state, so the report is not recorded."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
+    DeviceTooManyRequests:
+      description: "`rate_limited`: too many requests. The device waits for `Retry-After` before it tries again."
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/DeviceProblem' }
     DeploymentTransitioned:
       description: Transition effectuée
       content:
@@ -1314,6 +1487,31 @@ components:
             properties:
               field: { type: string }
               message: { type: string }
+    DeviceErrorCode:
+      type: string
+      description: |
+        Stable error codes of the device API. A device that receives a code it does not know relies on the HTTP status.
+      enum:
+        - protocol.missing_version
+        - protocol.unsupported
+        - request.invalid
+        - device.revoked
+        - rate_limited
+        - update.not_available
+        - update.already_finished
+    DeviceProblem:
+      description: Error of the device API. Same format as `Problem`, with a mandatory `code` from `DeviceErrorCode`.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [code]
+          properties:
+            code: { $ref: '#/components/schemas/DeviceErrorCode' }
+      examples:
+        - type: https://bascule.example.org/errors/protocol-unsupported
+          title: Unsupported protocol version
+          status: 400
+          code: protocol.unsupported
 
     Page:
       type: object
@@ -1612,6 +1810,22 @@ components:
         data: { type: object, additionalProperties: true }
 
     # ----- Appareils -----
+    Sha256Hex:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+      description: SHA-256 in lowercase hexadecimal.
+    FirmwareVersion:
+      type: string
+      maxLength: 31
+      pattern: '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+      description: Semantic version. An ESP-IDF image has room for 31 characters.
+      examples: ['1.2.0', '2.0.0-rc.1']
+    ReportId:
+      type: string
+      format: uuid
+      description: |
+        UUID v4 generated by the device for each report, and kept when the same report is sent again. The server
+        counts a `report_id` once per device: a repeat has no side effect.
     EnrollRequest:
       type: object
       required: [csr, hardware_id]
@@ -1627,51 +1841,320 @@ components:
         certificate: { type: string, description: Certificat client signé (PEM). }
         ca_chain: { type: string, description: Chaîne de l'autorité de certification (PEM). }
         expires_at: { type: string, format: date-time }
+    OtaState:
+      type: string
+      description: |
+        What the update task is doing during the check-in. `pending_verify` means that a new image has booted and is
+        testing itself.
+      enum: [idle, downloading, verifying, installing, pending_verify]
+    ResetReason:
+      type: string
+      description: Cause of the last restart. `esp_reset_reason_t` of ESP-IDF in lowercase, without `ESP_RST_`.
+      enum:
+        - unknown
+        - poweron
+        - ext
+        - sw
+        - panic
+        - int_wdt
+        - task_wdt
+        - wdt
+        - deepsleep
+        - brownout
+        - sdio
+        - usb
+        - jtag
+        - efuse
+        - pwr_glitch
+        - cpu_lockup
+    UpdateErrorCode:
+      type: string
+      description: |
+        Why an update did not succeed.
+
+        Refused before the download:
+        - `E_SIG_INVALID`: wrong signature, or key unknown or not allowed for the channel of the device.
+        - `E_NOT_COMPATIBLE`: wrong model or hardware revision, running version below `min_from_version`, or image
+          larger than a slot.
+        - `E_SECVER_LOW`: `secure_version` is lower than the one stored in the device.
+        - `E_VERSION_LOW`: `version` is not higher than the running one, and `allow_downgrade` is not set.
+        - `E_SEQ_REPLAY`: `sequence` is lower than the last one accepted.
+        - `E_EXPIRED`: `expires_at` is past. Checked only when the clock is reliable.
+
+        Failed before the new image booted:
+        - `E_DOWNLOAD_FAILED`: the binary could not be downloaded.
+        - `E_FLASH_WRITE`: the binary could not be written to the flash memory.
+        - `E_HASH_MISMATCH`: the SHA-256 of the binary is not the one in the manifest.
+
+        Rolled back after the new image booted:
+        - `E_BOOT_CRASH`: the new image restarted before it confirmed itself.
+        - `E_HEALTH_TIMEOUT`: the new image did not confirm itself within `confirm_timeout_s`.
+      enum:
+        - E_SIG_INVALID
+        - E_NOT_COMPATIBLE
+        - E_SECVER_LOW
+        - E_VERSION_LOW
+        - E_SEQ_REPLAY
+        - E_EXPIRED
+        - E_DOWNLOAD_FAILED
+        - E_FLASH_WRITE
+        - E_HASH_MISMATCH
+        - E_BOOT_CRASH
+        - E_HEALTH_TIMEOUT
     CheckinRequest:
       type: object
-      required: [firmware_version, state]
+      description: The device is identified by its certificate, so the body carries no device id.
+      required:
+        - report_id
+        - current_version
+        - build
+        - app_elf_sha256
+        - secure_version
+        - ota_state
+        - reset_reason
+        - uptime_s
+        - heap_free_min
+        - rssi
+        - wifi_reconnects
       properties:
-        firmware_version: { type: string }
-        build_id: { type: string }
-        state: { type: string, enum: [nominal, mise_a_jour, retour_arriere, degrade] }
-        uptime_seconds: { type: integer }
-        free_heap_bytes: { type: integer }
+        report_id: { $ref: '#/components/schemas/ReportId' }
+        current_version: { $ref: '#/components/schemas/FirmwareVersion' }
+        build: { type: integer, minimum: 0, description: Build number of the running image. }
+        app_elf_sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+          description: SHA-256 of the application ELF, stored in the image by ESP-IDF. Identifies the exact code running.
+        secure_version:
+          type: integer
+          minimum: 0
+          description: Anti-rollback counter of the running image. Not the release version.
+        ota_state: { $ref: '#/components/schemas/OtaState' }
+        reset_reason: { $ref: '#/components/schemas/ResetReason' }
+        uptime_s: { type: integer, minimum: 0, description: Seconds since the last restart. }
+        heap_free_min:
+          type: integer
+          minimum: 0
+          description: Lowest amount of free heap since the last restart, in bytes.
+        rssi: { type: integer, minimum: -128, maximum: 0, description: Strength of the Wi-Fi signal in dBm. }
+        wifi_reconnects: { type: integer, minimum: 0, description: Wi-Fi reconnections since the last restart. }
+        last_error_code:
+          $ref: '#/components/schemas/UpdateErrorCode'
+          description: Error of the last update that did not succeed. Absent when there is none.
+        payload:
+          type: object
+          description: Measures of the demo application, by name.
+          additionalProperties: { type: number }
+      examples:
+        - report_id: 0c9e4a52-7d1b-4f0e-9a63-5b8f2e7c1d34
+          current_version: 1.1.0
+          build: 55
+          app_elf_sha256: be91a043256c6c835b5fac4fd2f5a470f2471b3ba9ecee067bd4791f0e7aae0c
+          secure_version: 3
+          ota_state: idle
+          reset_reason: poweron
+          uptime_s: 86400
+          heap_free_min: 143200
+          rssi: -61
+          wifi_reconnects: 2
+          payload: { temperature_c: 21.4 }
     CheckinResponse:
       type: object
-      required: [next_checkin_seconds]
+      description: |
+        `deployment_id`, `manifest_id` and `confirm_timeout_s` are present when `action` is `update`. The same update is
+        offered at every check-in until the device reports a final state, so a device that lost power can resume it.
+        A device ignores the fields it does not know, and treats an unknown action as `none`.
+      required: [server_time, poll_after_s, action]
       properties:
-        next_checkin_seconds: { type: integer, minimum: 1 }
-        update: { $ref: '#/components/schemas/UpdateAssignment' }
-    UpdateAssignment:
+        server_time: { type: string, format: date-time, description: Server clock in UTC. }
+        poll_after_s:
+          type: integer
+          minimum: 5
+          maximum: 86400
+          description: Seconds before the next check-in. The device adds its own jitter.
+        action: { type: string, enum: [none, update] }
+        deployment_id: { type: string, format: uuid, description: To repeat in every update report. }
+        manifest_id: { type: string, format: uuid, description: Signed manifest to fetch. }
+        confirm_timeout_s:
+          type: integer
+          minimum: 10
+          maximum: 600
+          description: Seconds the new image has to confirm itself after it boots. Past that, the device rolls back.
+      if:
+        properties:
+          action: { const: update }
+      then:
+        required: [deployment_id, manifest_id, confirm_timeout_s]
+      examples:
+        - server_time: '2026-12-22T10:00:02Z'
+          poll_after_s: 900
+          action: none
+        - server_time: '2026-12-22T10:15:07Z'
+          poll_after_s: 900
+          action: update
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          manifest_id: 6f0f7c3a-1b7c-4c63-9b62-0a53c7d5f1a1
+          confirm_timeout_s: 60
+    ReleaseManifest:
       type: object
-      description: Mise à jour assignée (absente si aucune).
-      required: [deployment_id, manifest, manifest_signature]
+      description: Describes one release. The rules that a device checks before it downloads are in `UpdateErrorCode`.
+      required:
+        - schema
+        - manifest_id
+        - sequence
+        - org
+        - model
+        - hw_revisions
+        - version
+        - build
+        - channel
+        - secure_version
+        - artifact
+        - issued_at
+        - expires_at
+        - key_id
       properties:
-        deployment_id: { type: string, format: uuid }
-        manifest:
+        schema: { type: integer, const: 1, description: Version of the manifest format. }
+        manifest_id: { type: string, format: uuid }
+        sequence:
+          type: integer
+          minimum: 1
+          description: Grows with each manifest signed for a model, so that an old one cannot be replayed.
+        org: { type: string, pattern: '^[a-z0-9-]{1,32}$', description: Organization that publishes the release. }
+        model: { type: string, pattern: '^[a-z0-9-]{1,32}$', description: Device model the image is built for. }
+        hw_revisions:
+          type: array
+          description: Hardware revisions the image supports.
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, pattern: '^[A-Za-z0-9._-]{1,16}$' }
+        version: { $ref: '#/components/schemas/FirmwareVersion' }
+        build: { type: integer, minimum: 0, description: Build number of the image. }
+        channel: { type: string, enum: [dev, beta, stable] }
+        secure_version:
+          type: integer
+          minimum: 0
+          description: Anti-rollback counter. Raised only when a security flaw makes the older images unacceptable.
+        min_from_version:
+          $ref: '#/components/schemas/FirmwareVersion'
+          description: Lowest running version that can install this release. Absent when there is no limit.
+        allow_downgrade:
+          type: boolean
+          default: false
+          description: Allows a version that is not higher than the running one. `secure_version` still applies.
+        artifact:
           type: object
-          description: Manifeste signé ; format à confirmer avec Arlen.
-          required: [version, url, sha256, size_bytes]
+          required: [size, sha256, elf_sha256]
           properties:
-            version: { type: string }
-            url: { type: string, format: uri }
-            sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
-            size_bytes: { type: integer }
-        manifest_signature: { type: string, description: Signature du manifeste (base64). }
+            size: { type: integer, minimum: 1, description: Size of the binary in bytes. }
+            sha256:
+              $ref: '#/components/schemas/Sha256Hex'
+              description: SHA-256 of the binary.
+            elf_sha256:
+              $ref: '#/components/schemas/Sha256Hex'
+              description: SHA-256 of the ELF. The new image sends it as `app_elf_sha256` in its check-ins.
+        issued_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        key_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+          description: Key that signed the manifest. Must be the `key_id` sent with the signature.
+      examples:
+        - schema: 1
+          manifest_id: 6f0f7c3a-1b7c-4c63-9b62-0a53c7d5f1a1
+          sequence: 42
+          org: demo-org
+          model: esp32c6-demo
+          hw_revisions: [A, B]
+          version: 1.2.0
+          build: 57
+          channel: dev
+          secure_version: 3
+          min_from_version: 1.0.0
+          artifact:
+            size: 1245184
+            sha256: ce2dadf35264a053b6d7638d7595fa9673ed6db0d1d25ef64f60fb15e6bbce3d
+            elf_sha256: 488835a24401f29ff5b2650a45d2936c9f3d5fd4034cd89df097f108e0889278
+          issued_at: '2026-12-22T09:30:00Z'
+          expires_at: '2027-03-22T09:30:00Z'
+          key_id: dev-example-2026
+    ManifestSignature:
+      type: object
+      description: Detached signature of the exact bytes of the manifest.
+      required: [algorithm, key_id, value]
+      properties:
+        algorithm: { type: string, enum: [ecdsa-p256-sha256] }
+        key_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+          description: Public key to use, among those compiled into the firmware.
+        value:
+          type: string
+          contentEncoding: base64
+          pattern: '^[A-Za-z0-9+/]{86}==$'
+          description: 64 raw bytes in standard base64. r then s, 32 bytes each, big-endian. Not the DER form.
+    SignedManifest:
+      type: object
+      description: |
+        The example is really signed with a throwaway key, and can be used to test a verifier. Public key, as a
+        compressed point: `020748e31c7bb1660ea4e7415106b7361d7f458b42b1dbcb6f209dd2dfbac865ff`.
+      required: [manifest, manifest_signature]
+      properties:
+        manifest:
+          type: string
+          contentEncoding: base64
+          contentMediaType: application/json
+          contentSchema: { $ref: '#/components/schemas/ReleaseManifest' }
+          maxLength: 4096
+          description: Exact signed bytes of the manifest, in standard base64 with padding.
+        manifest_signature: { $ref: '#/components/schemas/ManifestSignature' }
+      examples:
+        - manifest: "eyJzY2hlbWEiOjEsIm1hbmlmZXN0X2lkIjoiNmYwZjdjM2EtMWI3Yy00YzYzLTliNjItMGE1M2M3ZDVmMWExIiwic2VxdWVuY2Ui\
+            OjQyLCJvcmciOiJkZW1vLW9yZyIsIm1vZGVsIjoiZXNwMzJjNi1kZW1vIiwiaHdfcmV2aXNpb25zIjpbIkEiLCJCIl0sInZlcnNp\
+            b24iOiIxLjIuMCIsImJ1aWxkIjo1NywiY2hhbm5lbCI6ImRldiIsInNlY3VyZV92ZXJzaW9uIjozLCJtaW5fZnJvbV92ZXJzaW9u\
+            IjoiMS4wLjAiLCJhcnRpZmFjdCI6eyJzaXplIjoxMjQ1MTg0LCJzaGEyNTYiOiJjZTJkYWRmMzUyNjRhMDUzYjZkNzYzOGQ3NTk1\
+            ZmE5NjczZWQ2ZGIwZDFkMjVlZjY0ZjYwZmIxNWU2YmJjZTNkIiwiZWxmX3NoYTI1NiI6IjQ4ODgzNWEyNDQwMWYyOWZmNWIyNjUw\
+            YTQ1ZDI5MzZjOWYzZDVmZDQwMzRjZDg5ZGYwOTdmMTA4ZTA4ODkyNzgifSwiaXNzdWVkX2F0IjoiMjAyNi0xMi0yMlQwOTozMDow\
+            MFoiLCJleHBpcmVzX2F0IjoiMjAyNy0wMy0yMlQwOTozMDowMFoiLCJrZXlfaWQiOiJkZXYtZXhhbXBsZS0yMDI2In0="
+          manifest_signature:
+            algorithm: ecdsa-p256-sha256
+            key_id: dev-example-2026
+            value: n5DtqQYcQ4+BFBIK+wMGoDN7j4V6x8duGTvKxhxe/vxnBtEPJcZGnSjwIEQLQLBRHe7/C9FdhOdxJg2asy7BGg==
+    UpdateState:
+      type: string
+      description: |
+        Step of an update. The usual order is `downloading`, `verifying`, `installing`, `pending_verify` (the new image
+        has booted and is testing itself), `succeeded` (it has confirmed itself). Two other states can follow any step:
+        - `failed`: the update stopped before the new image booted, and the device still runs the old one;
+        - `rolled_back`: the new image booted but did not confirm itself, and the device went back to the old one.
+
+        `succeeded`, `failed` and `rolled_back` are final.
+      enum: [downloading, verifying, installing, pending_verify, succeeded, failed, rolled_back]
     UpdateReport:
       type: object
-      required: [deployment_id, outcome, from_version]
+      description: One step of an update. `error_code` is present when `state` is `failed` or `rolled_back`.
+      required: [report_id, deployment_id, state]
       properties:
-        deployment_id: { type: string, format: uuid }
-        outcome: { type: string, enum: [succes, echec, retour_arriere] }
-        from_version: { type: string }
-        to_version: { type: string }
-        reason: { type: string, description: Raison en cas d'échec ou de retour arrière. }
-        reported_at: { type: string, format: date-time }
+        report_id: { $ref: '#/components/schemas/ReportId' }
+        deployment_id: { type: string, format: uuid, description: The one received in the check-in answer. }
+        state: { $ref: '#/components/schemas/UpdateState' }
+        error_code: { $ref: '#/components/schemas/UpdateErrorCode' }
+      if:
+        properties:
+          state: { enum: [failed, rolled_back] }
+      then:
+        required: [error_code]
+      examples:
+        - report_id: 5e2b8c1f-94d7-4a3e-8f60-c7d1a9b2e463
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          state: downloading
+        - report_id: a47f3d90-1c5e-4b28-9e7a-2f6b8d0c5e19
+          deployment_id: d1a2b3c4-5e6f-4a7b-8c9d-0e1f2a3b4c5d
+          state: failed
+          error_code: E_HASH_MISMATCH
     TelemetryReport:
       type: object
-      required: [samples]
+      required: [report_id, samples]
       properties:
+        report_id: { $ref: '#/components/schemas/ReportId' }
         samples:
           type: array
           minItems: 1
@@ -1691,8 +2174,9 @@ components:
           additionalProperties: { type: number }
     CrashReport:
       type: object
-      required: [build_id, core_dump]
+      required: [report_id, build_id, core_dump]
       properties:
+        report_id: { $ref: '#/components/schemas/ReportId' }
         build_id: { type: string }
         firmware_version: { type: string }
         core_dump:
@@ -1707,4 +2191,4 @@ components:
         accepted: { type: boolean }
         duplicate:
           type: boolean
-          description: Vrai si la clé d'idempotence a déjà été traitée.
+          description: Vrai si ce `report_id` a déjà été traité.
